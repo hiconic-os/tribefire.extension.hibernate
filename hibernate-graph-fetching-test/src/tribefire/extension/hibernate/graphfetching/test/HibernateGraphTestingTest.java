@@ -8,6 +8,9 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.hibernate.SessionFactory;
 import org.hibernate.engine.jdbc.connections.spi.ConnectionProvider;
@@ -24,9 +27,12 @@ import com.braintribe.gm.graphfetching.api.FetchBuilder;
 import com.braintribe.gm.graphfetching.api.Fetching;
 import com.braintribe.gm.graphfetching.api.node.EntityGraphNode;
 import com.braintribe.gm.graphfetching.api.query.FetchQuery;
+import com.braintribe.gm.graphfetching.api.query.FetchQueryFactory;
 import com.braintribe.gm.graphfetching.api.query.FetchQueryOptions;
+import com.braintribe.gm.graphfetching.api.query.FetchSource;
 import com.braintribe.gm.graphfetching.api.query.FetchResults;
 import com.braintribe.gm.graphfetching.test.model.data.ChunkedSource;
+import com.braintribe.gm.graphfetching.test.model.Company;
 import com.braintribe.gm.graphfetching.test.model.data.DataManagement;
 import com.braintribe.gm.graphfetching.test.model.data.DataResource;
 import com.braintribe.gm.graphfetching.test.model.data.DataSource;
@@ -96,6 +102,56 @@ public class HibernateGraphTestingTest extends AbstractGraphFetchingTest {
 		fetchBuilder.polymorphicJoin(true);
 		fetchBuilder.bulkSize(200);
 		return fetchBuilder;
+	}
+
+	@Override
+	protected FetchQueryFactory queryFactoryForTests(PersistenceGmSession session) {
+		return new HibernateSessionFetchQueryFactory(sessionFactory);
+	}
+
+	@Test
+	public void parallelBulksCompleteOutOfOrderButLinkOnTheCoordinator() {
+		List<Company> stored = lazySeeder.get().getIdmCompanies();
+		PersistenceGmSession session = newSession();
+		List<Company> companies = Arrays.asList(
+				session.query().entity(Company.T, stored.get(0).getId()).require(),
+				session.query().entity(Company.T, stored.get(1).getId()).require());
+		FetchQueryFactory delegate = new HibernateSessionFetchQueryFactory(sessionFactory);
+		AtomicInteger calls = new AtomicInteger();
+		CountDownLatch secondCompleted = new CountDownLatch(1);
+		FetchQueryFactory factory = new FetchQueryFactory() {
+			@Override
+			public FetchQuery createQuery(EntityType<?> entityType, String partition, FetchQueryOptions options) {
+				FetchQuery query = delegate.createQuery(entityType, partition, options);
+				return new FetchQuery() {
+					@Override public FetchSource from() { return query.from(); }
+					@Override public FetchResults fetchFor(Set<Object> ids) {
+						int call = calls.incrementAndGet();
+						if (call == 1) {
+							try {
+								if (!secondCompleted.await(5, TimeUnit.SECONDS))
+									throw new AssertionError("Second bulk did not execute while first was waiting");
+							} catch (InterruptedException e) {
+								Thread.currentThread().interrupt();
+								throw new IllegalStateException(e);
+							}
+						}
+						FetchResults results = query.fetchFor(ids);
+						if (call == 2)
+							secondCompleted.countDown();
+						return results;
+					}
+					@Override public String stringify() { return query.stringify(); }
+				};
+			}
+			@Override public boolean supportsSubTypeJoin() { return delegate.supportsSubTypeJoin(); }
+			@Override public boolean supportsParallelQueries() { return true; }
+		};
+		fetchBuilder(session, Fetching.rootNode(Company.T, Fetching.node(Company.lawyer)))
+				.queryFactory(factory).bulkSize(1).maxParallel(2).fetchMissing(companies);
+		Assertions.assertThat(calls.get()).isEqualTo(2);
+		Assertions.assertThat(companies.get(0).getLawyer()).isNotNull();
+		Assertions.assertThat(companies.get(1).getLawyer()).isNotNull();
 	}
 	
 	@Test

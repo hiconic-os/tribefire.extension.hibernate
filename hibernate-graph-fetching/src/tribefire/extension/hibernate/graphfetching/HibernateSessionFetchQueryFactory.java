@@ -31,6 +31,10 @@ import tribefire.extension.hibernate.graphfetching.sql.HibernateSqlFetchQuery;
 import tribefire.extension.hibernate.graphfetching.sql.PropertyIdentTuple;
 
 public class HibernateSessionFetchQueryFactory implements FetchQueryFactory {
+	@Override
+	public boolean supportsParallelQueries() {
+		return true;
+	}
 
 	private SessionFactoryImplementor sfi;
 	private ConnectionProvider cp;
